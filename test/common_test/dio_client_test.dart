@@ -1,11 +1,12 @@
 import 'dart:async';
-import 'dart:io' show HttpException;
+import 'dart:io' show HandshakeException, HttpException, SocketException;
 import 'dart:math' show min;
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:growthbook_sdk_flutter/src/Network/network.dart';
+import 'package:growthbook_sdk_flutter/src/Network/sse_scope.dart';
 
 // ---------------------------------------------------------------------------
 // Minimal mock HttpClientAdapter
@@ -531,51 +532,137 @@ void main() {
         expect(waits, 0);
       });
 
-      test('closeSseConnection stops a pending reconnect', () async {
+      test('closing the scope ends a pending backoff', () async {
         var calls = 0;
         var errors = 0;
+        final scope = SseScope();
         final waiting = Completer<void>();
-        final c = DioClient(waitBeforeSseRetry: (_) async {
-          if (!waiting.isCompleted) waiting.complete();
+        final c = DioClient(waitBeforeSseRetry: (_) {
+          waiting.complete();
+          return Completer<void>().future;
         });
         c.client.httpClientAdapter = _MockAdapter((_) async {
           return ResponseBody.fromString('', [200, 503][min(calls++, 1)]);
         });
 
-        await c.consumeSseConnections(
-          'http://test.com/sse',
-          (_) async {},
-          (_, __) => errors++,
-        );
+        await scope.run(() => c.consumeSseConnections(
+              'http://test.com/sse',
+              (_) async {},
+              (_, __) => errors++,
+            ));
         await waiting.future.timeout(const Duration(seconds: 5));
-        c.closeSseConnection();
+        scope.close();
         await Future<void>.delayed(const Duration(milliseconds: 50));
 
         expect(calls, 2);
         expect(errors, 0);
       });
 
-      test('closeSseConnection stops reconnecting after the stream ends',
-          () async {
+      testWidgets('closing the scope leaves no retry timer pending',
+          (tester) async {
         var calls = 0;
-        final stream = StreamController<Uint8List>();
-        final c = DioClient(waitBeforeSseRetry: (_) async {});
+        final scope = SseScope();
+        final c = DioClient();
         c.client.httpClientAdapter = _MockAdapter((_) async {
-          calls++;
-          return ResponseBody(stream.stream, 200);
+          return ResponseBody.fromString('', [200, 503][min(calls++, 1)]);
+        });
+
+        unawaited(scope.run(() => c.consumeSseConnections(
+              'http://test.com/sse',
+              (_) async {},
+              (_, __) {},
+            )));
+        for (var i = 0; i < 20; i++) {
+          await tester.pump(const Duration(milliseconds: 1));
+        }
+        expect(calls, 2);
+        scope.close();
+        await tester.pump();
+        // The test binding fails the test if a Timer is still pending.
+      });
+
+      test('closing a scope closes all of its streams and only those',
+          () async {
+        final streams = <StreamController<Uint8List>>[];
+        final c = _clientWith((_) async {
+          streams.add(StreamController<Uint8List>());
+          return ResponseBody(streams.last.stream, 200);
+        });
+        final first = SseScope();
+        final second = SseScope();
+        Future<void> connect(SseScope scope) =>
+            scope.run(() => c.consumeSseConnections(
+                'http://test.com/sse', (_) async {}, (_, __) {}));
+
+        await connect(first);
+        await connect(first);
+        await connect(second);
+        first.close();
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+
+        expect(streams.map((s) => s.hasListener), [false, false, true]);
+
+        // A later owner of the same client can still stream.
+        await connect(SseScope());
+        expect(streams.last.hasListener, isTrue);
+      });
+
+      test('does not report a dropped stream that it reconnects', () async {
+        var calls = 0;
+        final errors = <Object>[];
+        final reconnected = Completer<void>();
+        final c = _clientWith((_) async {
+          if (++calls == 1) {
+            return ResponseBody(
+                Stream.error(const SocketException('network changed')), 200);
+          }
+          reconnected.complete();
+          return ResponseBody(StreamController<Uint8List>().stream, 200);
         });
 
         await c.consumeSseConnections(
           'http://test.com/sse',
           (_) async {},
-          (_, __) {},
+          (e, _) => errors.add(e),
         );
-        c.closeSseConnection();
-        await stream.close();
-        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await reconnected.future.timeout(const Duration(seconds: 5));
 
-        expect(calls, 1);
+        expect(errors, isEmpty);
       });
+
+      for (final entry in {
+        'Connection terminated during handshake': 2,
+        'CERTIFICATE_VERIFY_FAILED': 1,
+      }.entries) {
+        test('reconnect handshake failure: ${entry.key}', () async {
+          var calls = 0;
+          var waits = 0;
+          final finished = Completer<void>();
+          final c = DioClient(waitBeforeSseRetry: (_) async => waits++);
+          c.client.httpClientAdapter = _MockAdapter((options) async {
+            switch (++calls) {
+              case 1:
+                return ResponseBody.fromString('', 200);
+              case 2:
+                throw DioException(
+                  requestOptions: options,
+                  error: HandshakeException(entry.key),
+                );
+              default:
+                return ResponseBody.fromString('', 401);
+            }
+          });
+
+          await c.consumeSseConnections(
+            'http://test.com/sse',
+            (_) async {},
+            (_, __) => finished.complete(),
+          );
+          await finished.future.timeout(const Duration(seconds: 5));
+
+          expect(waits, entry.value - 1);
+        });
+      }
 
       test('calls onError when SSE connection fails immediately', () async {
         final c = DioClient();
